@@ -4,11 +4,19 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
@@ -24,6 +32,7 @@ import com.kepord.ime.ai.AiConfigState
 import com.kepord.ime.ai.AiKeyStatus
 import com.kepord.ime.clipboard.ClipEntry
 import com.kepord.ime.model.KepordConfig
+import kotlin.math.hypot
 import kotlin.math.max
 
 class KepordImePanel(
@@ -37,7 +46,7 @@ class KepordImePanel(
         fun onDeleteClip(entry: ClipEntry)
         fun onClearUnpinned()
         fun onToggleLanguage()
-        fun onOpenSettings()
+        fun onOpenSettings(initialTab: Int = 0)
         fun onCommitEmoji(emoji: String)
         fun onEmojiBackspace()
         fun onMoveCursor(delta: Int)
@@ -68,6 +77,7 @@ class KepordImePanel(
 
     private val density = resources.displayMetrics.density
     private val spScale = resources.displayMetrics.scaledDensity
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var mode = OverlayMode.KEYBOARD
     private var clipFilter = 0
     private var allClips: List<ClipEntry> = emptyList()
@@ -80,6 +90,12 @@ class KepordImePanel(
     private val emojiGrid = GridLayout(context)
     private val emojiCategoryLabel = TextView(context)
     private val emojiScrollView = ScrollView(context)
+
+    private val emojiSkinPopupOverlay = FrameLayout(context)
+    private val emojiSkinPopupCard = LinearLayout(context)
+    private val skinPopupItemViews = mutableListOf<TextView>()
+    private var skinPopupVariants: List<String> = emptyList()
+    private var skinPopupSelectedIdx = 0
 
     private val mainColumn = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -97,6 +113,7 @@ class KepordImePanel(
 
     private val clipCountBadge = TextView(context)
     private val langBadge = TextView(context)
+    private val numpadBadge = TextView(context)
     private val fontBadge = TextView(context)
     private val aiBtn = TextView(context)
     private val mouseBtn = TextView(context)
@@ -124,6 +141,16 @@ class KepordImePanel(
     private var aiStateSnapshot = AiConfigState()
     private var aiMessagesSnapshot: List<AiChatMessage> = emptyList()
     private var aiModelDropdownOpen = false
+
+    private val vibrator: Vibrator? by lazy {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+            vm?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+        }
+    }
 
     init {
         layoutParams = ViewGroup.LayoutParams(
@@ -206,6 +233,17 @@ class KepordImePanel(
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT)
         )
 
+        buildEmojiSkinPopupOverlay()
+        emojiSkinPopupOverlay.visibility = View.GONE
+        addView(
+            emojiSkinPopupOverlay,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
+
+        keyboardView.onPageChanged = { page ->
+            updateNumpadButtonUi(mode == OverlayMode.KEYBOARD && page == KeyboardPage.NUMPAD)
+        }
+
         keyboardView.popupDelegate = object : KepordKeyboardView.PopupDelegate {
             override fun showSingleKeyPopup(
                 anchorRectInKb: RectF,
@@ -230,6 +268,11 @@ class KepordImePanel(
         }
     }
 
+    override fun onDetachedFromWindow() {
+        mainHandler.removeCallbacksAndMessages(null)
+        super.onDetachedFromWindow()
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val widthSize = MeasureSpec.getSize(widthMeasureSpec)
         val heightMode = MeasureSpec.getMode(heightMeasureSpec)
@@ -250,6 +293,10 @@ class KepordImePanel(
         val measuredH = mainColumn.measuredHeight
 
         popupOverlay.measure(
+            MeasureSpec.makeMeasureSpec(measuredW, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(measuredH, MeasureSpec.EXACTLY)
+        )
+        emojiSkinPopupOverlay.measure(
             MeasureSpec.makeMeasureSpec(measuredW, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(measuredH, MeasureSpec.EXACTLY)
         )
@@ -337,6 +384,9 @@ class KepordImePanel(
         }
         aiKeysChip.text = "🔑 $healthyCount/${providerKeys.size}"
         renderAiModelPickerList()
+        if (aiMessagesSnapshot.isEmpty()) {
+            updateAiChatMessages(emptyList(), isLoading = false)
+        }
     }
 
     fun updateAiChatMessages(messages: List<AiChatMessage>, isLoading: Boolean, statusNote: String = "") {
@@ -346,14 +396,36 @@ class KepordImePanel(
 
         aiMessagesList.removeAllViews()
         if (messages.isEmpty()) {
+            val providerKeysCount = aiStateSnapshot.keys.count { it.provider == aiStateSnapshot.provider }
             val welcome = TextView(context).apply {
                 text = "اسأل الذكاء الاصطناعي أي سؤال (أسعار الصرف الآن، ترجمة، برمجة، بحث ويب) وسيتم استخدام مفاتيحك الذكية بالتناوب التلقائي."
                 setTextColor(Color.rgb(175, 175, 190))
                 textSize = 12f
                 gravity = Gravity.CENTER
-                setPadding(dp(12), dp(22), dp(12), dp(16))
+                setPadding(dp(12), dp(14), dp(12), dp(10))
             }
             aiMessagesList.addView(welcome)
+
+            if (providerKeysCount == 0) {
+                val addKeyHintBtn = TextView(context).apply {
+                    text = "🔑 لم تتم إضافة مفاتيح API — اضغط هنا لإضافة المفاتيح (حتى 100 مفتاح) ⚙"
+                    setTextColor(Color.BLACK)
+                    textSize = 11.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    gravity = Gravity.CENTER
+                    background = pillDrawable(Color.WHITE, Color.WHITE)
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                    setOnClickListener { actions.onOpenSettings(4) }
+                }
+                aiMessagesList.addView(
+                    addKeyHintBtn,
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                        leftMargin = dp(8)
+                        rightMargin = dp(8)
+                        bottomMargin = dp(8)
+                    }
+                )
+            }
             return
         }
 
@@ -361,10 +433,10 @@ class KepordImePanel(
             val bubble = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(10), dp(7), dp(10), dp(7))
-                background = if (msg.isUser) {
-                    pillDrawable(Color.rgb(26, 26, 34), Color.rgb(90, 90, 108))
-                } else {
-                    pillDrawable(Color.rgb(12, 12, 16), Color.WHITE)
+                background = when {
+                    msg.isUser -> pillDrawable(Color.rgb(26, 26, 34), Color.rgb(90, 90, 108))
+                    msg.isError -> pillDrawable(Color.rgb(28, 14, 16), Color.rgb(220, 100, 100))
+                    else -> pillDrawable(Color.rgb(12, 12, 16), Color.WHITE)
                 }
             }
 
@@ -391,15 +463,40 @@ class KepordImePanel(
                     orientation = LinearLayout.HORIZONTAL
                     setPadding(0, dp(6), 0, 0)
                 }
-                val insertBtn = TextView(context).apply {
-                    text = "إدراج في النص ↵"
-                    setTextColor(Color.BLACK)
-                    textSize = 10.5f
-                    typeface = Typeface.DEFAULT_BOLD
-                    background = pillDrawable(Color.WHITE, Color.WHITE)
-                    setPadding(dp(9), dp(4), dp(9), dp(4))
-                    setOnClickListener { actions.onInsertAiReply(msg.text) }
+                if (!msg.isError) {
+                    val insertBtn = TextView(context).apply {
+                        text = "إدراج في النص ↵"
+                        setTextColor(Color.BLACK)
+                        textSize = 10.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        background = pillDrawable(Color.WHITE, Color.WHITE)
+                        setPadding(dp(9), dp(4), dp(9), dp(4))
+                        setOnClickListener { actions.onInsertAiReply(msg.text) }
+                    }
+                    actRow.addView(
+                        insertBtn,
+                        LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(6)
+                        }
+                    )
+                } else {
+                    val fixKeysBtn = TextView(context).apply {
+                        text = "فحص المفاتيح ⚙"
+                        setTextColor(Color.BLACK)
+                        textSize = 10.5f
+                        typeface = Typeface.DEFAULT_BOLD
+                        background = pillDrawable(Color.WHITE, Color.WHITE)
+                        setPadding(dp(9), dp(4), dp(9), dp(4))
+                        setOnClickListener { actions.onOpenSettings(4) }
+                    }
+                    actRow.addView(
+                        fixKeysBtn,
+                        LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(6)
+                        }
+                    )
                 }
+
                 val copyBtn = TextView(context).apply {
                     text = "نسخ"
                     setTextColor(Color.WHITE)
@@ -409,12 +506,6 @@ class KepordImePanel(
                     setPadding(dp(9), dp(4), dp(9), dp(4))
                     setOnClickListener { actions.onCopyAiReply(msg.text) }
                 }
-                actRow.addView(
-                    insertBtn,
-                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                        marginEnd = dp(6)
-                    }
-                )
                 actRow.addView(copyBtn)
                 bubble.addView(actRow)
             }
@@ -442,6 +533,7 @@ class KepordImePanel(
 
     fun switchMode(newMode: OverlayMode) {
         popupOverlay.clear()
+        hideSkinTonePopup()
         if (newMode != OverlayMode.KEYBOARD && isComposingAiPrompt) {
             isComposingAiPrompt = false
             aiDraftBar.visibility = View.GONE
@@ -456,13 +548,27 @@ class KepordImePanel(
         aiChatContainer.visibility = if (mode == OverlayMode.AI_CHAT) View.VISIBLE else View.GONE
         touchpadFallbackContainer.visibility = if (mode == OverlayMode.TOUCHPAD_PROMPT) View.VISIBLE else View.GONE
         keyboardView.setActiveWindowVisibility(mode == OverlayMode.KEYBOARD)
+        updateNumpadButtonUi(mode == OverlayMode.KEYBOARD && keyboardView.isNumpadActive())
 
         if (mode == OverlayMode.EMOJI) {
             emojiCategories = EmojiCatalog.getCategories(recentEmojis)
+            if (selectedEmojiCategoryIdx >= emojiCategories.size) {
+                selectedEmojiCategoryIdx = 1.coerceAtMost(emojiCategories.lastIndex)
+            }
             renderEmojiCategoryTabs()
             populateEmojiGrid()
         }
         requestLayout()
+    }
+
+    private fun updateNumpadButtonUi(active: Boolean) {
+        if (active) {
+            numpadBadge.setTextColor(Color.BLACK)
+            numpadBadge.background = pillDrawable(Color.WHITE, Color.WHITE)
+        } else {
+            numpadBadge.setTextColor(Color.WHITE)
+            numpadBadge.background = pillDrawable(Color.rgb(20, 20, 26), Color.rgb(62, 62, 74))
+        }
     }
 
     private fun buildTopToolbar(): LinearLayout {
@@ -470,28 +576,30 @@ class KepordImePanel(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.rgb(6, 6, 8))
-            setPadding(dp(5), dp(4), dp(5), dp(4))
+            setPadding(dp(4), dp(4), dp(4), dp(4))
         }
 
         clipCountBadge.apply {
             text = "حافظة(0)"
             setTextColor(Color.WHITE)
-            textSize = 10.5f
+            textSize = 9.8f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
             gravity = Gravity.CENTER
             background = pillDrawable(Color.rgb(20, 20, 26), Color.rgb(62, 62, 74))
             setOnClickListener { switchMode(OverlayMode.CLIPBOARD) }
         }
         bar.addView(
             clipCountBadge,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f).apply { marginEnd = dp(3) }
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.12f).apply { marginEnd = dp(2) }
         )
 
         langBadge.apply {
             text = "AR/EN"
             setTextColor(Color.WHITE)
-            textSize = 10.5f
+            textSize = 9.8f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
             gravity = Gravity.CENTER
             background = pillDrawable(Color.rgb(20, 20, 26), Color.rgb(62, 62, 74))
             setOnClickListener {
@@ -501,64 +609,89 @@ class KepordImePanel(
         }
         bar.addView(
             langBadge,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.90f).apply { marginEnd = dp(3) }
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.84f).apply { marginEnd = dp(2) }
+        )
+
+        numpadBadge.apply {
+            text = "123"
+            setTextColor(Color.WHITE)
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            gravity = Gravity.CENTER
+            background = pillDrawable(Color.rgb(20, 20, 26), Color.rgb(62, 62, 74))
+            setOnClickListener {
+                if (mode != OverlayMode.KEYBOARD) {
+                    switchMode(OverlayMode.KEYBOARD)
+                    keyboardView.activateNumpad()
+                } else {
+                    keyboardView.toggleNumpad()
+                }
+            }
+        }
+        bar.addView(
+            numpadBadge,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.62f).apply { marginEnd = dp(2) }
         )
 
         bar.addView(
             toolbarBtn("😀") { switchMode(OverlayMode.EMOJI) },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f).apply { marginEnd = dp(3) }
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.54f).apply { marginEnd = dp(2) }
         )
 
         mouseBtn.apply {
             text = "🖱 ماوس"
             setTextColor(Color.WHITE)
-            textSize = 10.5f
+            textSize = 9.8f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
             gravity = Gravity.CENTER
             background = pillDrawable(Color.rgb(18, 18, 24), Color.rgb(75, 75, 90))
             setOnClickListener { actions.onActivateMouseTouchpad() }
         }
         bar.addView(
             mouseBtn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.95f).apply { marginEnd = dp(3) }
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.90f).apply { marginEnd = dp(2) }
         )
 
         aiBtn.apply {
             text = "✨ AI"
             setTextColor(Color.BLACK)
-            textSize = 10.5f
+            textSize = 9.8f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
             gravity = Gravity.CENTER
             background = pillDrawable(Color.WHITE, Color.WHITE)
             setOnClickListener { switchMode(OverlayMode.AI_CHAT) }
         }
         bar.addView(
             aiBtn,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.78f).apply { marginEnd = dp(3) }
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.74f).apply { marginEnd = dp(2) }
         )
 
         bar.addView(
             toolbarBtn("تحرير") { switchMode(OverlayMode.EDIT_TOOLS) },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.68f).apply { marginEnd = dp(3) }
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.64f).apply { marginEnd = dp(2) }
         )
 
         fontBadge.apply {
             text = "الخط"
             setTextColor(Color.rgb(210, 210, 220))
-            textSize = 10f
+            textSize = 9.8f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
             gravity = Gravity.CENTER
             background = pillDrawable(Color.rgb(18, 18, 22), Color.rgb(48, 48, 58))
-            setOnClickListener { actions.onOpenSettings() }
+            setOnClickListener { actions.onOpenSettings(3) }
         }
         bar.addView(
             fontBadge,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.66f).apply { marginEnd = dp(3) }
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.60f).apply { marginEnd = dp(2) }
         )
 
         bar.addView(
-            toolbarBtn("⚙") { actions.onOpenSettings() },
-            LinearLayout.LayoutParams(dp(32), LinearLayout.LayoutParams.MATCH_PARENT)
+            toolbarBtn("⚙") { actions.onOpenSettings(0) },
+            LinearLayout.LayoutParams(dp(28), LinearLayout.LayoutParams.MATCH_PARENT)
         )
 
         return bar
@@ -568,8 +701,9 @@ class KepordImePanel(
         return TextView(context).apply {
             text = label
             setTextColor(Color.rgb(235, 235, 245))
-            textSize = 10.5f
+            textSize = 9.8f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
             gravity = Gravity.CENTER
             background = pillDrawable(Color.rgb(18, 18, 22), Color.rgb(48, 48, 58))
             setOnClickListener { onClick() }
@@ -710,12 +844,12 @@ class KepordImePanel(
         )
 
         aiKeysChip.apply {
-            text = "🔑 0"
+            text = "🔑 0/0"
             setTextColor(Color.rgb(210, 210, 222))
             textSize = 10f
             background = pillDrawable(Color.rgb(16, 16, 20), Color.rgb(55, 55, 66))
             setPadding(dp(6), dp(5), dp(6), dp(5))
-            setOnClickListener { actions.onOpenSettings() }
+            setOnClickListener { actions.onOpenSettings(4) }
         }
         header.addView(
             aiKeysChip,
@@ -1092,6 +1226,7 @@ class KepordImePanel(
                 gravity = Gravity.CENTER
                 setPadding(dp(10), dp(5), dp(10), dp(5))
                 setOnClickListener {
+                    hideSkinTonePopup()
                     selectedEmojiCategoryIdx = idx
                     renderEmojiCategoryTabs()
                     populateEmojiGrid()
@@ -1173,21 +1308,260 @@ class KepordImePanel(
 
     private fun populateEmojiGrid() {
         val cat = emojiCategories.getOrElse(selectedEmojiCategoryIdx) { emojiCategories.first() }
-        emojiCategoryLabel.text = "${cat.titleAr} (${cat.emojis.size})"
+        val hasSkinItems = cat.emojis.any { EmojiCatalog.hasSkinTones(it) }
+        emojiCategoryLabel.text = if (hasSkinItems) {
+            "${cat.titleAr} (${cat.emojis.size}) • اضغط مطولاً لاختيار اللون"
+        } else {
+            "${cat.titleAr} (${cat.emojis.size})"
+        }
         emojiGrid.removeAllViews()
+
         cat.emojis.forEach { emoji ->
-            val cell = TextView(context).apply {
+            val hasSkin = EmojiCatalog.hasSkinTones(emoji)
+            val cell = EmojiCellView(context).apply {
                 text = emoji
                 textSize = 23f
                 gravity = Gravity.CENTER
+                hasSkinToneOption = hasSkin
                 setPadding(dp(2), dp(7), dp(2), dp(7))
-                setOnClickListener { actions.onCommitEmoji(emoji) }
+                attachEmojiCellTouchListener(this, emoji, hasSkin)
             }
             val lp = GridLayout.LayoutParams().apply {
                 width = 0
                 columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
             }
             emojiGrid.addView(cell, lp)
+        }
+    }
+
+    private fun attachEmojiCellTouchListener(cell: EmojiCellView, emoji: String, hasSkin: Boolean) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var longPressTriggered = false
+        var slidIntoPopup = false
+        var pendingLongPress: Runnable? = null
+
+        cell.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    longPressTriggered = false
+                    slidIntoPopup = false
+                    pendingLongPress?.let { mainHandler.removeCallbacks(it) }
+
+                    if (hasSkin) {
+                        val variants = EmojiCatalog.getSkinToneVariants(emoji)
+                        if (variants.size > 1) {
+                            val r = Runnable {
+                                longPressTriggered = true
+                                emojiScrollView.requestDisallowInterceptTouchEvent(true)
+                                performEmojiHaptic(14L)
+                                showSkinTonePopup(v, variants)
+                            }
+                            pendingLongPress = r
+                            mainHandler.postDelayed(r, 310L)
+                        }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (!longPressTriggered) {
+                        if (hypot(event.rawX - downRawX, event.rawY - downRawY) > 12f * density) {
+                            pendingLongPress?.let { mainHandler.removeCallbacks(it) }
+                            pendingLongPress = null
+                        }
+                        return@setOnTouchListener false
+                    }
+
+                    val cardLoc = IntArray(2)
+                    emojiSkinPopupCard.getLocationOnScreen(cardLoc)
+                    val cardW = emojiSkinPopupCard.width.toFloat().coerceAtLeast(1f)
+                    val cardTop = cardLoc[1].toFloat()
+                    val cardBottom = cardTop + emojiSkinPopupCard.height
+
+                    val movedHoriz = kotlin.math.abs(event.rawX - downRawX) > 16f * density
+                    val movedIntoPopup = event.rawY in (cardTop - 20f * density)..(cardBottom + 16f * density)
+                    if (movedHoriz || movedIntoPopup) {
+                        slidIntoPopup = true
+                        val relX = (event.rawX - cardLoc[0]).coerceIn(0f, cardW - 1f)
+                        val newIdx = ((relX / cardW) * skinPopupVariants.size)
+                            .toInt()
+                            .coerceIn(0, (skinPopupVariants.size - 1).coerceAtLeast(0))
+                        if (newIdx != skinPopupSelectedIdx) {
+                            skinPopupSelectedIdx = newIdx
+                            performEmojiHaptic(6L)
+                            refreshSkinPopupHighlights()
+                        }
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    pendingLongPress?.let { mainHandler.removeCallbacks(it) }
+                    pendingLongPress = null
+                    emojiScrollView.requestDisallowInterceptTouchEvent(false)
+
+                    if (longPressTriggered) {
+                        if (slidIntoPopup && skinPopupVariants.isNotEmpty()) {
+                            val chosen = skinPopupVariants[skinPopupSelectedIdx.coerceIn(0, skinPopupVariants.lastIndex)]
+                            hideSkinTonePopup()
+                            actions.onCommitEmoji(chosen)
+                        }
+                    } else {
+                        actions.onCommitEmoji(emoji)
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    pendingLongPress?.let { mainHandler.removeCallbacks(it) }
+                    pendingLongPress = null
+                    emojiScrollView.requestDisallowInterceptTouchEvent(false)
+                    false
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private fun buildEmojiSkinPopupOverlay() {
+        emojiSkinPopupOverlay.apply {
+            isClickable = true
+            isFocusable = true
+            setBackgroundColor(Color.argb(95, 0, 0, 0))
+            setOnClickListener { hideSkinTonePopup() }
+        }
+
+        emojiSkinPopupCard.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 12f * density
+                setColor(Color.rgb(14, 14, 20))
+                setStroke((1.5f * density).toInt().coerceAtLeast(1), Color.WHITE)
+            }
+            setPadding(dp(5), dp(5), dp(5), dp(5))
+        }
+
+        emojiSkinPopupOverlay.addView(
+            emojiSkinPopupCard,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+    }
+
+    private fun showSkinTonePopup(anchorView: View, variants: List<String>) {
+        skinPopupVariants = variants
+        skinPopupSelectedIdx = 0
+        emojiSkinPopupCard.removeAllViews()
+        skinPopupItemViews.clear()
+
+        val itemW = dp(40)
+        val itemH = dp(42)
+
+        variants.forEachIndexed { idx, variant ->
+            val tv = TextView(context).apply {
+                text = variant
+                textSize = 22f
+                gravity = Gravity.CENTER
+                setOnClickListener {
+                    actions.onCommitEmoji(variant)
+                    hideSkinTonePopup()
+                }
+            }
+            skinPopupItemViews.add(tv)
+            emojiSkinPopupCard.addView(tv, LinearLayout.LayoutParams(itemW, itemH))
+        }
+        refreshSkinPopupHighlights()
+
+        val panelLoc = IntArray(2)
+        val anchorLoc = IntArray(2)
+        getLocationInWindow(panelLoc)
+        anchorView.getLocationInWindow(anchorLoc)
+
+        val anchorLeft = anchorLoc[0] - panelLoc[0]
+        val anchorTop = anchorLoc[1] - panelLoc[1]
+        val anchorBottom = anchorTop + anchorView.height
+        val anchorCenterX = anchorLeft + anchorView.width / 2
+
+        val popupW = itemW * variants.size + dp(10)
+        val popupH = itemH + dp(10)
+        val maxW = width.coerceAtLeast(popupW + dp(12))
+        val maxH = height.coerceAtLeast(popupH + dp(12))
+
+        val leftMargin = (anchorCenterX - popupW / 2).coerceIn(dp(6), max(dp(6), maxW - popupW - dp(6)))
+        val topAbove = anchorTop - popupH - dp(4)
+        val topMargin = if (topAbove >= dp(2)) {
+            topAbove
+        } else {
+            (anchorBottom + dp(4)).coerceAtMost((maxH - popupH - dp(2)).coerceAtLeast(dp(2)))
+        }
+
+        val lp = (emojiSkinPopupCard.layoutParams as FrameLayout.LayoutParams).apply {
+            gravity = Gravity.TOP or Gravity.START
+            this.leftMargin = leftMargin
+            this.topMargin = topMargin
+        }
+        emojiSkinPopupCard.layoutParams = lp
+        emojiSkinPopupOverlay.visibility = View.VISIBLE
+        emojiSkinPopupOverlay.bringToFront()
+    }
+
+    private fun refreshSkinPopupHighlights() {
+        skinPopupItemViews.forEachIndexed { idx, tv ->
+            tv.background = if (idx == skinPopupSelectedIdx) {
+                pillDrawable(Color.argb(95, 255, 255, 255), Color.WHITE)
+            } else {
+                null
+            }
+        }
+    }
+
+    private fun hideSkinTonePopup() {
+        if (emojiSkinPopupOverlay.visibility != View.GONE) {
+            emojiSkinPopupOverlay.visibility = View.GONE
+            skinPopupVariants = emptyList()
+            skinPopupSelectedIdx = 0
+        }
+    }
+
+    private fun performEmojiHaptic(ms: Long) {
+        val vib = vibrator ?: return
+        if (!vib.hasVibrator()) return
+        try {
+            vib.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (_: Throwable) {
+        }
+    }
+
+    private inner class EmojiCellView(context: Context) : TextView(context) {
+        var hasSkinToneOption = false
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(140, 220, 220, 232)
+            style = Paint.Style.FILL
+        }
+        private val cornerPath = Path()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (hasSkinToneOption && width > 0 && height > 0) {
+                val s = 5.2f * density
+                val r = width - 3f * density
+                val b = height - 3f * density
+                cornerPath.reset()
+                cornerPath.moveTo(r, b)
+                cornerPath.lineTo(r - s, b)
+                cornerPath.lineTo(r, b - s)
+                cornerPath.close()
+                canvas.drawPath(cornerPath, dotPaint)
+            }
         }
     }
 
