@@ -36,19 +36,48 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
         val provider = st.provider
         val baseUrl = resolveBaseUrl(st)
 
-        val candidates = selectCandidateKeys(st)
-        if (candidates.isEmpty()) {
+        val providerKeys = st.keys.filter { it.provider == provider }
+        if (providerKeys.isEmpty()) {
             return@withContext FetchModelsResult(
                 success = false,
                 message = "أضف مفتاح API واحد على الأقل لمزود ${provider.titleAr} أولاً."
             )
         }
 
+        val candidates = selectCandidateKeys(st).ifEmpty { providerKeys }
         var lastErr = "تعذّر جلب النماذج"
+        var networkFailures = 0
+
         for (keyEntry in candidates) {
-            val res = when (provider) {
-                AiProvider.GEMINI -> httpGet("$baseUrl/models?pageSize=200", mapOf("x-goog-api-key" to keyEntry.apiKey))
-                else -> httpGet("$baseUrl/models", mapOf("Authorization" to "Bearer ${keyEntry.apiKey}"))
+            val cleanKey = KepordAiPrefs.sanitizeApiKey(keyEntry.apiKey)
+            if (cleanKey.isEmpty()) continue
+
+            var res = when (provider) {
+                AiProvider.GEMINI -> httpGet(
+                    "$baseUrl/models?pageSize=200",
+                    mapOf("x-goog-api-key" to cleanKey)
+                )
+                else -> httpGet(
+                    "$baseUrl/models",
+                    mapOf("Authorization" to "Bearer $cleanKey")
+                )
+            }
+
+            if (provider == AiProvider.CUSTOM_OPENAI && res.code == 404 && !baseUrl.endsWith("/v1")) {
+                res = httpGet("$baseUrl/v1/models", mapOf("Authorization" to "Bearer $cleanKey"))
+            }
+
+            if (res.code == -1) {
+                if (res.body.startsWith(PERMISSION_ERR_PREFIX)) {
+                    return@withContext FetchModelsResult(
+                        success = false,
+                        message = "ينقص التطبيق إذن الإنترنت (INTERNET) في AndroidManifest.xml."
+                    )
+                }
+                networkFailures++
+                lastErr = "خطأ اتصال بالشبكة: ${res.body}"
+                if (networkFailures >= 2) break
+                continue
             }
 
             if (res.code in 200..299) {
@@ -56,10 +85,11 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
                 if (parsed.isNotEmpty()) {
                     markKeyHealthy(keyEntry.id)
                     aiPrefs.update { cur ->
-                        val nextModel = if (parsed.any { it.id == cur.selectedModel }) {
-                            cur.selectedModel
+                        val curClean = cur.selectedModel.trim().removePrefix("models/")
+                        val nextModel = if (parsed.any { it.id == curClean }) {
+                            curClean
                         } else {
-                            parsed.first().id
+                            pickBestDefaultModel(provider, parsed)
                         }
                         cur.copy(fetchedModels = parsed, selectedModel = nextModel)
                     }
@@ -73,7 +103,7 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
                 }
             } else {
                 lastErr = classifyAndRecordKeyFailure(keyEntry, res.code, res.body)
-                if (!shouldRetryNextKey(res.code)) break
+                if (!shouldRetryNextKey(res.code, res.body)) break
             }
         }
 
@@ -87,17 +117,26 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
         val st = aiPrefs.current()
         val provider = st.provider
         val baseUrl = resolveBaseUrl(st)
-        val model = st.selectedModel.ifBlank { provider.defaultModel }
+        val rawSelectedModel = st.selectedModel.trim().removePrefix("models/").ifBlank { provider.defaultModel }
+
+        val providerKeys = st.keys.filter { it.provider == provider }
+        if (providerKeys.isEmpty()) {
+            return@withContext AiReplyResult(
+                success = false,
+                text = "لا يوجد مفتاح API مضاف لـ ${provider.titleAr}.\nأضف مفتاحاً (حتى 100 مفتاح للتبديل التلقائي) من إعدادات التطبيق ← تبويب الذكاء."
+            )
+        }
 
         val candidates = selectCandidateKeys(st)
         if (candidates.isEmpty()) {
             return@withContext AiReplyResult(
                 success = false,
-                text = "لا يوجد مفتاح API متاح لـ ${provider.titleAr}.\nأضف مفتاحاً (أو عدة مفاتيح للتبديل التلقائي) من إعدادات التطبيق ← تبويب الذكاء."
+                text = "جميع المفاتيح المضافة (${providerKeys.size}) متوقفة حالياً بسبب انتهاء الحصة أو عدم الصلاحية.\nافتح تبويب الذكاء واضغط (إعادة تنشيط الكل) أو تأكد من صحة المفاتيح."
             )
         }
 
-        // Pre-fetch live web snippet for non-native providers when Web Search is enabled
+        val cleanHistory = history.filterNot { it.isError }
+
         val liveWebSnippet = if (st.webSearchEnabled && (provider == AiProvider.OPENAI || provider == AiProvider.CUSTOM_OPENAI)) {
             fetchLiveWebSnippet(userPrompt)
         } else {
@@ -106,50 +145,113 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
 
         var switchedCount = 0
         var lastErrorMsg = "تعذّر الاتصال بالنموذج."
+        var consecutiveNetErrors = 0
 
         for ((attemptIdx, keyEntry) in candidates.withIndex()) {
             if (attemptIdx > 0) switchedCount++
 
-            val result = when (provider) {
-                AiProvider.GEMINI -> callGemini(
-                    baseUrl = baseUrl,
-                    model = model,
-                    apiKey = keyEntry.apiKey,
-                    systemPrompt = st.systemPrompt,
-                    history = history,
-                    userPrompt = userPrompt,
-                    webSearch = st.webSearchEnabled
-                )
-                else -> callOpenAiCompatible(
+            val cleanKey = KepordAiPrefs.sanitizeApiKey(keyEntry.apiKey)
+            if (cleanKey.isEmpty()) {
+                classifyAndRecordKeyFailure(keyEntry, 401, "API_KEY_INVALID")
+                continue
+            }
+
+            if (provider == AiProvider.GEMINI) {
+                val modelChain = buildGeminiModelFallbackChain(rawSelectedModel)
+                var result: InternalCallResult? = null
+                var succeededModel = rawSelectedModel
+
+                for ((mIdx, tryModel) in modelChain.withIndex()) {
+                    val callRes = callGemini(
+                        baseUrl = baseUrl,
+                        model = tryModel,
+                        apiKey = cleanKey,
+                        systemPrompt = st.systemPrompt,
+                        history = cleanHistory,
+                        userPrompt = userPrompt,
+                        webSearch = st.webSearchEnabled
+                    )
+                    result = callRes
+                    if (callRes.httpCode in 200..299 && callRes.reply != null) {
+                        succeededModel = tryModel
+                        break
+                    }
+                    if (!isGeminiModelFallbackError(callRes.httpCode, callRes.rawBody) || mIdx == modelChain.lastIndex) {
+                        break
+                    }
+                }
+
+                val finalRes = result ?: InternalCallResult(-1, "Empty response", null)
+                if (finalRes.httpCode == -1) {
+                    if (finalRes.rawBody.startsWith(PERMISSION_ERR_PREFIX)) {
+                        return@withContext AiReplyResult(
+                            success = false,
+                            text = "التطبيق يفتقد إذن الإنترنت (INTERNET) في AndroidManifest.xml."
+                        )
+                    }
+                    consecutiveNetErrors++
+                    lastErrorMsg = "تعذّر الوصول للشبكة: ${finalRes.rawBody}"
+                    if (consecutiveNetErrors >= 2) break
+                    continue
+                }
+                consecutiveNetErrors = 0
+
+                if (finalRes.httpCode in 200..299 && finalRes.reply != null) {
+                    if (succeededModel != rawSelectedModel) {
+                        aiPrefs.update { cur -> cur.copy(selectedModel = succeededModel) }
+                    }
+                    markKeyHealthy(keyEntry.id, advanceRoundRobin = true)
+                    return@withContext finalRes.reply.copy(
+                        usedKeyLabel = keyEntry.label,
+                        switchedKeysCount = switchedCount
+                    )
+                } else {
+                    lastErrorMsg = classifyAndRecordKeyFailure(keyEntry, finalRes.httpCode, finalRes.rawBody)
+                    if (!shouldRetryNextKey(finalRes.httpCode, finalRes.rawBody)) break
+                }
+            } else {
+                val result = callOpenAiCompatible(
                     provider = provider,
                     baseUrl = baseUrl,
-                    model = model,
-                    apiKey = keyEntry.apiKey,
+                    model = rawSelectedModel,
+                    apiKey = cleanKey,
                     systemPrompt = st.systemPrompt,
-                    history = history,
+                    history = cleanHistory,
                     userPrompt = userPrompt,
                     webSearch = st.webSearchEnabled,
                     liveWebSnippet = liveWebSnippet
                 )
-            }
 
-            if (result.httpCode in 200..299 && result.reply != null) {
-                markKeyHealthy(keyEntry.id, advanceRoundRobin = true)
-                return@withContext result.reply.copy(
-                    usedKeyLabel = keyEntry.label,
-                    switchedKeysCount = switchedCount
-                )
-            } else {
-                lastErrorMsg = classifyAndRecordKeyFailure(keyEntry, result.httpCode, result.rawBody)
-                if (!shouldRetryNextKey(result.httpCode) && !isQuotaBody(result.rawBody)) {
-                    break
+                if (result.httpCode == -1) {
+                    if (result.rawBody.startsWith(PERMISSION_ERR_PREFIX)) {
+                        return@withContext AiReplyResult(
+                            success = false,
+                            text = "التطبيق يفتقد إذن الإنترنت (INTERNET) في AndroidManifest.xml."
+                        )
+                    }
+                    consecutiveNetErrors++
+                    lastErrorMsg = "تعذّر الوصول للشبكة: ${result.rawBody}"
+                    if (consecutiveNetErrors >= 2) break
+                    continue
+                }
+                consecutiveNetErrors = 0
+
+                if (result.httpCode in 200..299 && result.reply != null) {
+                    markKeyHealthy(keyEntry.id, advanceRoundRobin = true)
+                    return@withContext result.reply.copy(
+                        usedKeyLabel = keyEntry.label,
+                        switchedKeysCount = switchedCount
+                    )
+                } else {
+                    lastErrorMsg = classifyAndRecordKeyFailure(keyEntry, result.httpCode, result.rawBody)
+                    if (!shouldRetryNextKey(result.httpCode, result.rawBody)) break
                 }
             }
         }
 
         return@withContext AiReplyResult(
             success = false,
-            text = "تعذر الرد بعد تجربة ${candidates.size} مفتاح:\n$lastErrorMsg",
+            text = "تعذر الرد بعد تجربة ${switchedCount + 1} مفتاح:\n$lastErrorMsg",
             switchedKeysCount = switchedCount
         )
     }
@@ -160,6 +262,32 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
         val reply: AiReplyResult?
     )
 
+    private fun buildGeminiModelFallbackChain(primary: String): List<String> {
+        val defaults = listOf(
+            primary,
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
+            "gemini-3-flash-preview",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.0-flash"
+        )
+        return defaults.map { it.trim().removePrefix("models/") }.filter { it.isNotEmpty() }.distinct()
+    }
+
+    private fun isGeminiModelFallbackError(code: Int, body: String): Boolean {
+        val lower = body.lowercase(Locale.ROOT)
+        if (code == 404) return true
+        if (code == 400 && (lower.contains("not found") || lower.contains("not supported") || lower.contains("deprecated"))) {
+            return true
+        }
+        if (code == 429 && lower.contains("limit: 0")) {
+            return true
+        }
+        return false
+    }
+
     private fun callGemini(
         baseUrl: String,
         model: String,
@@ -169,32 +297,57 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
         userPrompt: String,
         webSearch: Boolean
     ): InternalCallResult {
-        val url = "$baseUrl/models/$model:generateContent"
+        val cleanModel = model.trim().removePrefix("models/")
+        val url = "$baseUrl/models/$cleanModel:generateContent"
         val headers = mapOf(
             "x-goog-api-key" to apiKey,
             "Content-Type" to "application/json"
         )
 
-        fun buildBody(includeGoogleSearchTool: Boolean): String {
-            val contents = JSONArray()
+        fun buildNormalizedContents(prependSystem: Boolean): JSONArray {
+            val turns = mutableListOf<Pair<String, String>>()
             for (msg in history.takeLast(10)) {
-                contents.put(
+                val role = if (msg.isUser) "user" else "model"
+                val text = msg.text.trim()
+                if (text.isEmpty()) continue
+                if (turns.isEmpty() && role == "model") continue
+                if (turns.isNotEmpty() && turns.last().first == role) {
+                    val prev = turns.removeAt(turns.lastIndex)
+                    turns.add(role to "${prev.second}\n$text")
+                } else {
+                    turns.add(role to text)
+                }
+            }
+
+            val finalUserText = if (prependSystem && systemPrompt.isNotBlank()) {
+                "$systemPrompt\n\n$userPrompt"
+            } else {
+                userPrompt
+            }
+
+            if (turns.isNotEmpty() && turns.last().first == "user") {
+                val prev = turns.removeAt(turns.lastIndex)
+                turns.add("user" to "${prev.second}\n$finalUserText")
+            } else {
+                turns.add("user" to finalUserText)
+            }
+
+            val arr = JSONArray()
+            for ((role, text) in turns) {
+                arr.put(
                     JSONObject().apply {
-                        put("role", if (msg.isUser) "user" else "model")
-                        put("parts", JSONArray().put(JSONObject().put("text", msg.text)))
+                        put("role", role)
+                        put("parts", JSONArray().put(JSONObject().put("text", text)))
                     }
                 )
             }
-            contents.put(
-                JSONObject().apply {
-                    put("role", "user")
-                    put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
-                }
-            )
+            return arr
+        }
 
+        fun buildBody(includeGoogleSearchTool: Boolean, includeSystemInstruction: Boolean): String {
             val root = JSONObject().apply {
-                put("contents", contents)
-                if (systemPrompt.isNotBlank()) {
+                put("contents", buildNormalizedContents(prependSystem = !includeSystemInstruction))
+                if (includeSystemInstruction && systemPrompt.isNotBlank()) {
                     put(
                         "systemInstruction",
                         JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
@@ -207,10 +360,21 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
             return root.toString()
         }
 
-        var res = httpPost(url, headers, buildBody(webSearch))
-        // Fallback cleanly if a specific legacy Gemini model rejects google_search tool
-        if (webSearch && res.code == 400 && (res.body.contains("google_search", true) || res.body.contains("tool", true))) {
-            res = httpPost(url, headers, buildBody(false))
+        var usedSearchTool = webSearch
+        var usedSysInstr = true
+        var res = httpPost(url, headers, buildBody(usedSearchTool, usedSysInstr))
+
+        if (usedSearchTool && (res.code == 400 || res.code == 403)) {
+            val l = res.body.lowercase(Locale.ROOT)
+            if (l.contains("google_search") || l.contains("search") || l.contains("grounding") || l.contains("tool") || l.contains("supported")) {
+                usedSearchTool = false
+                res = httpPost(url, headers, buildBody(false, usedSysInstr))
+            }
+        }
+
+        if (res.code == 400 && (res.body.contains("Developer instruction", true) || res.body.contains("systemInstruction", true))) {
+            usedSysInstr = false
+            res = httpPost(url, headers, buildBody(usedSearchTool, false))
         }
 
         if (res.code !in 200..299) {
@@ -222,11 +386,19 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
             val candidates = json.optJSONArray("candidates")
             val first = candidates?.optJSONObject(0)
             val parts = first?.optJSONObject("content")?.optJSONArray("parts")
-            val sb = StringBuilder()
+
+            val normalSb = StringBuilder()
+            val fallbackSb = StringBuilder()
             if (parts != null) {
                 for (i in 0 until parts.length()) {
-                    val t = parts.optJSONObject(i)?.optString("text", "").orEmpty()
-                    if (t.isNotEmpty()) sb.append(t)
+                    val p = parts.optJSONObject(i) ?: continue
+                    val t = p.optString("text", "")
+                    if (t.isNotEmpty()) {
+                        if (!p.optBoolean("thought", false)) {
+                            normalSb.append(t)
+                        }
+                        fallbackSb.append(t)
+                    }
                 }
             }
 
@@ -243,12 +415,24 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
             val queries = grounding?.optJSONArray("webSearchQueries")
             val didSearch = (queries != null && queries.length() > 0) || sources.isNotEmpty()
 
-            val text = sb.toString().trim().ifEmpty { "لم يرجع النموذج نصاً." }
+            val extracted = normalSb.toString().trim().ifEmpty { fallbackSb.toString().trim() }
+            val text = if (extracted.isNotEmpty()) {
+                extracted
+            } else {
+                val blockReason = json.optJSONObject("promptFeedback")?.optString("blockReason", "").orEmpty()
+                val finishReason = first?.optString("finishReason", "").orEmpty()
+                when {
+                    blockReason.isNotBlank() -> "تم حظر الرد بسبب سياسة المحتوى ($blockReason)."
+                    finishReason.isNotBlank() -> "لم يُرجع النموذج نصاً (الحالة: $finishReason)."
+                    else -> "لم يرجع النموذج نصاً."
+                }
+            }
+
             InternalCallResult(
                 res.code,
                 res.body,
                 AiReplyResult(
-                    success = true,
+                    success = extracted.isNotEmpty(),
                     text = text,
                     usedWebSearch = didSearch,
                     sourcesText = if (sources.isNotEmpty()) "المصادر: ${sources.joinToString(" • ")}" else ""
@@ -271,7 +455,7 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
         liveWebSnippet: String
     ): InternalCallResult {
         val cleanBase = baseUrl.trimEnd('/')
-        val url = "$cleanBase/chat/completions"
+        var url = "$cleanBase/chat/completions"
         val headers = mutableMapOf(
             "Authorization" to "Bearer $apiKey",
             "Content-Type" to "application/json"
@@ -310,24 +494,49 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
             }
         }
 
-        val res = httpPost(url, headers, body.toString())
+        var res = httpPost(url, headers, body.toString())
+        if (provider == AiProvider.CUSTOM_OPENAI && res.code == 404 && !cleanBase.endsWith("/v1")) {
+            url = "$cleanBase/v1/chat/completions"
+            res = httpPost(url, headers, body.toString())
+        }
+
         if (res.code !in 200..299) {
             return InternalCallResult(res.code, res.body, null)
         }
 
         return try {
             val json = JSONObject(res.body)
-            val content = json.getJSONArray("choices")
-                .getJSONObject(0)
-                .getJSONObject("message")
-                .getString("content")
-                .trim()
+            val choice = json.getJSONArray("choices").getJSONObject(0)
+            val msgObj = choice.optJSONObject("message")
+            val rawContent = msgObj?.opt("content")
+
+            val parsedText = when (rawContent) {
+                is String -> rawContent
+                is JSONArray -> {
+                    val sb = StringBuilder()
+                    for (i in 0 until rawContent.length()) {
+                        val item = rawContent.optJSONObject(i)
+                        val t = item?.optString("text", "").orEmpty()
+                        if (t.isNotEmpty()) sb.append(t)
+                    }
+                    sb.toString()
+                }
+                else -> ""
+            }.trim().ifEmpty {
+                msgObj?.optString("reasoning_content", "").orEmpty().trim()
+                    .ifEmpty { choice.optString("text", "").trim() }
+            }
+
+            if (parsedText.isEmpty()) {
+                return InternalCallResult(500, "Empty content from model", null)
+            }
+
             InternalCallResult(
                 res.code,
                 res.body,
                 AiReplyResult(
                     success = true,
-                    text = content,
+                    text = parsedText,
                     usedWebSearch = webSearch && (provider == AiProvider.OPENROUTER || liveWebSnippet.isNotBlank())
                 )
             )
@@ -338,7 +547,6 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
 
     private fun fetchLiveWebSnippet(query: String): String {
         val sb = StringBuilder()
-        // 1. Live currency exchange rates if user asks about exchange/currency/dollar/shekel/dinar/euro
         val lower = query.lowercase(Locale.ROOT)
         val currencyHints = listOf(
             "صرف", "دولار", "يورو", "شيكل", "دينار", "ريال", "درهم", "جنيه", "ليرة",
@@ -364,7 +572,6 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
             }
         }
 
-        // 2. DuckDuckGo Instant Answer live lookup
         runCatching {
             val encoded = URLEncoder.encode(query.take(180), "UTF-8")
             val res = httpGet(
@@ -386,13 +593,18 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
     private fun parseModelsResponse(provider: AiProvider, rawBody: String): List<AiModelInfo> {
         val out = mutableListOf<AiModelInfo>()
         runCatching {
-            val json = JSONObject(rawBody)
+            val trimmed = rawBody.trim()
             if (provider == AiProvider.GEMINI) {
+                val json = JSONObject(trimmed)
                 val arr = json.optJSONArray("models") ?: return@runCatching
                 for (i in 0 until arr.length()) {
                     val m = arr.getJSONObject(i)
+                    val fullName = m.optString("name", "")
+                    val cleanId = fullName.removePrefix("models/")
+                    if (cleanId.isBlank()) continue
+
                     val methods = m.optJSONArray("supportedGenerationMethods")
-                    var supportsGen = false
+                    var supportsGen = methods == null
                     if (methods != null) {
                         for (j in 0 until methods.length()) {
                             if (methods.optString(j) == "generateContent") {
@@ -402,17 +614,22 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
                         }
                     }
                     if (!supportsGen) continue
-                    val fullName = m.optString("name", "")
-                    val cleanId = fullName.removePrefix("models/")
-                    if (cleanId.isNotBlank()) {
-                        val disp = m.optString("displayName", cleanId).ifBlank { cleanId }
-                        out.add(AiModelInfo(id = cleanId, displayName = disp))
+                    val lowerId = cleanId.lowercase(Locale.ROOT)
+                    if (lowerId.contains("embedding") || lowerId.contains("aqa") || lowerId.contains("imagen") || lowerId.contains("veo")) {
+                        continue
                     }
+
+                    val disp = m.optString("displayName", cleanId).ifBlank { cleanId }
+                    out.add(AiModelInfo(id = cleanId, displayName = disp))
                 }
             } else {
-                val arr = json.optJSONArray("data") ?: return@runCatching
+                val arr = if (trimmed.startsWith("[")) {
+                    JSONArray(trimmed)
+                } else {
+                    JSONObject(trimmed).optJSONArray("data") ?: return@runCatching
+                }
                 for (i in 0 until arr.length()) {
-                    val m = arr.getJSONObject(i)
+                    val m = arr.optJSONObject(i) ?: continue
                     val id = m.optString("id", "")
                     if (id.isNotBlank()) {
                         val disp = m.optString("name", id).ifBlank { id }
@@ -425,12 +642,30 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
         return out
     }
 
+    private fun pickBestDefaultModel(provider: AiProvider, models: List<AiModelInfo>): String {
+        if (provider == AiProvider.GEMINI) {
+            val preferred = listOf(
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash",
+                "gemini-3-flash-preview",
+                "gemini-2.5-flash-lite",
+                "gemini-2.5-flash",
+                "gemini-2.0-flash"
+            )
+            for (p in preferred) {
+                models.firstOrNull { it.id.equals(p, ignoreCase = true) }?.let { return it.id }
+            }
+            models.firstOrNull { it.id.contains("flash", ignoreCase = true) }?.let { return it.id }
+        }
+        return models.first().id
+    }
+
     private fun selectCandidateKeys(state: AiConfigState): List<AiApiKeyEntry> {
         val now = System.currentTimeMillis()
         val providerKeys = state.keys.filter { it.provider == state.provider }
         if (providerKeys.isEmpty()) return emptyList()
 
-        // Revive expired cooldown keys automatically
         val refreshed = providerKeys.map { k ->
             if (k.status == AiKeyStatus.COOLDOWN && k.cooldownUntilMs <= now) {
                 k.copy(status = AiKeyStatus.ACTIVE, cooldownUntilMs = 0L, lastError = "")
@@ -440,16 +675,15 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
         }
 
         val activeList = refreshed.filter { it.status == AiKeyStatus.ACTIVE }
-        if (activeList.isNotEmpty()) {
+        val orderedActive = if (activeList.isNotEmpty()) {
             val start = state.roundRobinIndex % activeList.size
-            return activeList.drop(start) + activeList.take(start)
+            activeList.drop(start) + activeList.take(start)
+        } else {
+            emptyList()
         }
 
-        // Fallback to cooldown keys sorted by earliest expiry before giving up
         val cooldowns = refreshed.filter { it.status == AiKeyStatus.COOLDOWN }.sortedBy { it.cooldownUntilMs }
-        if (cooldowns.isNotEmpty()) return cooldowns
-
-        return emptyList()
+        return orderedActive + cooldowns
     }
 
     private fun markKeyHealthy(keyId: String, advanceRoundRobin: Boolean = false) {
@@ -475,25 +709,35 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
         val humanErr: String
 
         when {
-            httpCode == 401 || lower.contains("api_key_invalid") || lower.contains("invalid api key") -> {
+            httpCode == 401 ||
+                lower.contains("api_key_invalid") ||
+                lower.contains("api key not valid") ||
+                lower.contains("invalid api key") ||
+                lower.contains("incorrect api key") ||
+                lower.contains("expired") -> {
                 newStatus = AiKeyStatus.INVALID
                 cooldownMs = 0L
-                humanErr = "مفتاح غير صالح (${entry.label})"
+                humanErr = "مفتاح غير صالح أو منتهي (${entry.label})"
             }
-            httpCode == 402 || lower.contains("insufficient_quota") || lower.contains("exceeded your current quota") || lower.contains("billing") || lower.contains("credit") -> {
+            httpCode == 402 ||
+                lower.contains("insufficient_quota") ||
+                lower.contains("exceeded your current quota") ||
+                lower.contains("billing") ||
+                lower.contains("credit") -> {
                 newStatus = AiKeyStatus.QUOTA_EXCEEDED
                 cooldownMs = 0L
-                humanErr = "نفدت حصة المفتاح (${entry.label})"
+                humanErr = "نفدت حصة/رصيد المفتاح (${entry.label})"
             }
-            httpCode == 429 || httpCode == 503 || lower.contains("rate") || lower.contains("quota") || lower.contains("resource_exhausted") -> {
+            httpCode == 429 ||
+                httpCode == 503 ||
+                httpCode == 403 ||
+                lower.contains("rate") ||
+                lower.contains("quota") ||
+                lower.contains("resource_exhausted") ||
+                lower.contains("overloaded") -> {
                 newStatus = AiKeyStatus.COOLDOWN
-                cooldownMs = now + 65_000L
-                humanErr = "تم بلوغ حد الطلبات المؤقت (${entry.label})"
-            }
-            httpCode == 403 -> {
-                newStatus = AiKeyStatus.QUOTA_EXCEEDED
-                cooldownMs = 0L
-                humanErr = "مرفوض الصلاحية/الحصة (${entry.label})"
+                cooldownMs = now + 60_000L
+                humanErr = "حد طلبات/صلاحية مؤقت (${entry.label}): ${extractShortApiError(rawBody)}"
             }
             else -> {
                 newStatus = entry.status
@@ -516,21 +760,27 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
         return humanErr
     }
 
-    private fun shouldRetryNextKey(code: Int): Boolean {
-        return code == 401 || code == 402 || code == 403 || code == 429 || code == 500 || code == 503
-    }
-
-    private fun isQuotaBody(body: String): Boolean {
-        val l = body.lowercase(Locale.ROOT)
-        return l.contains("quota") || l.contains("rate") || l.contains("limit") || l.contains("exhausted")
+    private fun shouldRetryNextKey(code: Int, rawBody: String): Boolean {
+        if (code == 401 || code == 402 || code == 403 || code == 404 || code == 429 || code == 500 || code == 502 || code == 503 || code == 504) {
+            return true
+        }
+        val lower = rawBody.lowercase(Locale.ROOT)
+        return lower.contains("key") ||
+            lower.contains("quota") ||
+            lower.contains("rate") ||
+            lower.contains("limit") ||
+            lower.contains("exhausted") ||
+            lower.contains("permission") ||
+            lower.contains("location") ||
+            lower.contains("region")
     }
 
     private fun extractShortApiError(raw: String): String {
         return runCatching {
             val obj = JSONObject(raw)
             obj.optJSONObject("error")?.optString("message")
-                ?: obj.optString("message", raw.take(120))
-        }.getOrElse { raw.take(120) }
+                ?: obj.optString("message", raw.take(140))
+        }.getOrElse { raw.take(140) }
     }
 
     private fun resolveBaseUrl(st: AiConfigState): String {
@@ -552,14 +802,18 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
+                instanceFollowRedirects = true
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
+                setRequestProperty("Accept", "application/json")
                 for ((k, v) in headers) setRequestProperty(k, v)
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }.orEmpty()
+            val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } }.orEmpty()
             HttpResponse(code, text)
+        } catch (se: SecurityException) {
+            HttpResponse(-1, "$PERMISSION_ERR_PREFIX: ${se.message}")
         } catch (t: Throwable) {
             HttpResponse(-1, t.message ?: "Network error")
         } finally {
@@ -571,15 +825,17 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
         urlStr: String,
         headers: Map<String, String>,
         jsonBody: String,
-        timeoutMs: Int = 35000
+        timeoutMs: Int = 32000
     ): HttpResponse {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true
+                instanceFollowRedirects = true
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
+                setRequestProperty("Accept", "application/json")
                 for ((k, v) in headers) setRequestProperty(k, v)
             }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
@@ -588,12 +844,18 @@ class KepordAiEngine(private val aiPrefs: KepordAiPrefs) {
             }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }.orEmpty()
+            val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() } }.orEmpty()
             HttpResponse(code, text)
+        } catch (se: SecurityException) {
+            HttpResponse(-1, "$PERMISSION_ERR_PREFIX: ${se.message}")
         } catch (t: Throwable) {
             HttpResponse(-1, t.message ?: "Network error")
         } finally {
             conn?.disconnect()
         }
+    }
+
+    companion object {
+        private const val PERMISSION_ERR_PREFIX = "PERMISSION_DENIED_INTERNET"
     }
 }
