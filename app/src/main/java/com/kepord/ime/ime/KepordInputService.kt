@@ -103,9 +103,10 @@ class KepordInputService : InputMethodService() {
                 toggleLanguage()
             }
 
-            override fun onOpenSettings() {
+            override fun onOpenSettings(initialTab: Int) {
                 val intent = Intent(this@KepordInputService, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra("open_tab", initialTab)
                 }
                 startActivity(intent)
             }
@@ -283,8 +284,11 @@ class KepordInputService : InputMethodService() {
         applyDarkImeNavigationBar()
         clipboardStore.captureFromSystemClipboard(clipboardManager)
         imePanel?.updateRecentEmojis(preferences.getRecentEmojis())
-        imePanel?.exitAiComposing()
-        imePanel?.switchMode(KepordImePanel.OverlayMode.KEYBOARD)
+        imePanel?.updateAiState(aiPrefs.current())
+        if (!restarting) {
+            imePanel?.exitAiComposing()
+            imePanel?.switchMode(KepordImePanel.OverlayMode.KEYBOARD)
+        }
         imePanel?.keyboardView?.setActiveWindowVisibility(true)
     }
 
@@ -303,27 +307,40 @@ class KepordInputService : InputMethodService() {
     private fun sendAiPromptInternal(prompt: String) {
         if (isAiBusy || prompt.isBlank()) return
         isAiBusy = true
-        val priorHistory = aiHistory.toList()
+        val priorHistory = aiHistory.filterNot { it.isError }
         aiHistory.add(AiChatMessage(isUser = true, text = prompt))
         imePanel?.updateAiChatMessages(aiHistory.toList(), isLoading = true)
 
         serviceScope.launch {
-            val res = aiEngine.sendChat(priorHistory, prompt)
-            val metaParts = mutableListOf<String>()
-            if (res.usedKeyLabel.isNotBlank()) metaParts.add(res.usedKeyLabel)
-            if (res.switchedKeysCount > 0) metaParts.add("تبديل تلقائي ×${res.switchedKeysCount}")
-            if (res.usedWebSearch) metaParts.add("بحث ويب ✓")
-            if (res.sourcesText.isNotBlank()) metaParts.add(res.sourcesText)
+            try {
+                val res = aiEngine.sendChat(priorHistory, prompt)
+                val metaParts = mutableListOf<String>()
+                if (res.usedKeyLabel.isNotBlank()) metaParts.add(res.usedKeyLabel)
+                if (res.switchedKeysCount > 0) metaParts.add("تبديل تلقائي ×${res.switchedKeysCount}")
+                if (res.usedWebSearch) metaParts.add("بحث ويب ✓")
+                if (res.sourcesText.isNotBlank()) metaParts.add(res.sourcesText)
 
-            aiHistory.add(
-                AiChatMessage(
-                    isUser = false,
-                    text = res.text,
-                    meta = metaParts.joinToString(" • ")
+                aiHistory.add(
+                    AiChatMessage(
+                        isUser = false,
+                        text = res.text,
+                        meta = metaParts.joinToString(" • "),
+                        isError = !res.success
+                    )
                 )
-            )
-            isAiBusy = false
-            imePanel?.updateAiChatMessages(aiHistory.toList(), isLoading = false)
+                imePanel?.updateAiChatMessages(aiHistory.toList(), isLoading = false)
+            } catch (t: Throwable) {
+                aiHistory.add(
+                    AiChatMessage(
+                        isUser = false,
+                        text = "حدث خطأ غير متوقع: ${t.message ?: "تعذر الاتصال"}",
+                        isError = true
+                    )
+                )
+                imePanel?.updateAiChatMessages(aiHistory.toList(), isLoading = false)
+            } finally {
+                isAiBusy = false
+            }
         }
     }
 
@@ -332,13 +349,22 @@ class KepordInputService : InputMethodService() {
         isAiBusy = true
         imePanel?.updateAiChatMessages(aiHistory.toList(), isLoading = true, statusNote = "جاري جلب النماذج المتاحة...")
         serviceScope.launch {
-            val res = aiEngine.fetchAvailableModels()
-            isAiBusy = false
-            imePanel?.updateAiChatMessages(
-                aiHistory.toList(),
-                isLoading = false,
-                statusNote = res.message
-            )
+            try {
+                val res = aiEngine.fetchAvailableModels()
+                imePanel?.updateAiChatMessages(
+                    aiHistory.toList(),
+                    isLoading = false,
+                    statusNote = res.message
+                )
+            } catch (t: Throwable) {
+                imePanel?.updateAiChatMessages(
+                    aiHistory.toList(),
+                    isLoading = false,
+                    statusNote = "تعذر جلب النماذج: ${t.message ?: "خطأ غير متوقع"}"
+                )
+            } finally {
+                isAiBusy = false
+            }
         }
     }
 
