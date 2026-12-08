@@ -183,7 +183,16 @@ class KepordAiPrefs(context: Context) {
             ?.let { runCatching { AiProvider.valueOf(it) }.getOrNull() }
             ?: AiProvider.GEMINI
 
-        val keys = parseKeys(prefs.getString("keys_json", "[]") ?: "[]")
+        var keys = parseKeys(prefs.getString("keys_json", "[]") ?: "[]")
+        if (!prefs.getBoolean("migrated_v2_revive_keys", false)) {
+            keys = keys.map { it.copy(status = AiKeyStatus.ACTIVE, cooldownUntilMs = 0L, lastError = "") }
+            val revivedArr = serializeKeys(keys)
+            prefs.edit()
+                .putString("keys_json", revivedArr.toString())
+                .putBoolean("migrated_v2_revive_keys", true)
+                .apply()
+        }
+
         val models = parseModels(prefs.getString("models_json_${provider.name}", "[]") ?: "[]")
 
         return AiConfigState(
@@ -203,9 +212,9 @@ class KepordAiPrefs(context: Context) {
         )
     }
 
-    private fun writeState(s: AiConfigState) {
+    private fun serializeKeys(keys: List<AiApiKeyEntry>): JSONArray {
         val keysArr = JSONArray()
-        for (k in s.keys) {
+        for (k in keys) {
             keysArr.put(
                 JSONObject().apply {
                     put("id", k.id)
@@ -218,7 +227,11 @@ class KepordAiPrefs(context: Context) {
                 }
             )
         }
+        return keysArr
+    }
 
+    private fun writeState(s: AiConfigState) {
+        val keysArr = serializeKeys(s.keys)
         val modelsArr = JSONArray()
         for (m in s.fetchedModels) {
             modelsArr.put(
