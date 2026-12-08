@@ -1168,4 +1168,96 @@ class KepordKeyboardView @JvmOverloads constructor(
         val p = phase % 1f
         when (config.wavePattern) {
             WavePattern.HORIZONTAL -> shaderMatrix.setTranslate(p * w, 0f)
-            WavePattern
+            WavePattern.VERTICAL -> shaderMatrix.setTranslate(0f, p * h)
+            WavePattern.DIAGONAL -> shaderMatrix.setTranslate(p * w, p * h)
+            WavePattern.RADIAL -> {
+                val scale = 0.7f + 0.6f * (0.5f + 0.5f * sin(phase * 2f * PI.toFloat()))
+                shaderMatrix.setScale(scale, scale, w * 0.5f, h * 0.5f)
+            }
+            else -> Unit
+        }
+        shader.setLocalMatrix(shaderMatrix)
+    }
+
+    private fun evaluateKeyColor(
+        pk: PlacedKey,
+        index: Int,
+        totalKeys: Int,
+        phase: Float,
+        nowMs: Long,
+        isPressed: Boolean
+    ): Int {
+        var base = if (config.letterColorMode == LetterColorMode.STATIC) {
+            config.staticLetterColor
+        } else {
+            val t = when (config.wavePattern) {
+                WavePattern.HORIZONTAL -> (pk.normX - phase)
+                WavePattern.VERTICAL -> (pk.normY - phase)
+                WavePattern.DIAGONAL -> ((pk.normX + pk.normY) * 0.5f - phase)
+                WavePattern.RADIAL -> {
+                    val d = hypot(pk.normX - 0.5f, pk.normY - 0.5f)
+                    (d * 1.4f - phase)
+                }
+                WavePattern.BREATHING -> phase * 0.55f
+                WavePattern.KEY_CASCADE -> ((index.toFloat() / totalKeys.toFloat()) - phase)
+            }
+            samplePalette(t)
+        }
+
+        if (config.reactiveTouchRipple) {
+            val boost = computeRippleBoost(pk.rect.centerX(), pk.rect.centerY(), nowMs)
+            if (boost > 0.02f) {
+                base = blendToWhite(base, boost * 0.75f)
+            }
+        }
+        if (isPressed) {
+            base = blendToWhite(base, 0.5f)
+        }
+        return base
+    }
+
+    private fun samplePalette(tInput: Float): Int {
+        val stops = paletteStops
+        if (stops.size <= 1) return stops.firstOrNull() ?: Color.WHITE
+        val t = ((tInput % 1f) + 1f) % 1f
+        val scaled = t * (stops.size - 1)
+        val idx = scaled.toInt().coerceIn(0, stops.size - 2)
+        val frac = scaled - idx
+        val c1 = stops[idx]
+        val c2 = stops[idx + 1]
+        val r = (Color.red(c1) + (Color.red(c2) - Color.red(c1)) * frac).toInt()
+        val g = (Color.green(c1) + (Color.green(c2) - Color.green(c1)) * frac).toInt()
+        val b = (Color.blue(c1) + (Color.blue(c2) - Color.blue(c1)) * frac).toInt()
+        return Color.rgb(r.coerceIn(0, 255), g.coerceIn(0, 255), b.coerceIn(0, 255))
+    }
+
+    private fun scaleBrightness(color: Int, factor: Float): Int {
+        val r = (Color.red(color) * factor).toInt().coerceIn(0, 255)
+        val g = (Color.green(color) * factor).toInt().coerceIn(0, 255)
+        val b = (Color.blue(color) * factor).toInt().coerceIn(0, 255)
+        return Color.rgb(r, g, b)
+    }
+
+    private fun blendToWhite(color: Int, amt: Float): Int {
+        val f = amt.coerceIn(0f, 1f)
+        val r = (Color.red(color) + (255 - Color.red(color)) * f).toInt()
+        val g = (Color.green(color) + (255 - Color.green(color)) * f).toInt()
+        val b = (Color.blue(color) + (255 - Color.blue(color)) * f).toInt()
+        return Color.rgb(r, g, b)
+    }
+
+    private fun performHaptic(ms: Int) {
+        if (ms <= 0) return
+        val vib = vibrator ?: return
+        if (!vib.hasVibrator()) return
+        try {
+            vib.vibrate(VibrationEffect.createOneShot(ms.toLong(), VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun playMechanicalSound() {
+        if (!config.keySoundEnabled) return
+        soundEngine?.playKeyClick(config.mechanicalSoundProfile, config.keySoundVolume)
+    }
+}
