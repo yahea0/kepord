@@ -79,6 +79,7 @@ class KepordKeyboardView @JvmOverloads constructor(
     var listener: Listener? = null
     var popupDelegate: PopupDelegate? = null
     var soundEngine: MechanicalSoundEngine? = null
+    var onPageChanged: ((KeyboardPage) -> Unit)? = null
 
     private var config = KepordConfig()
     private var currentPage = KeyboardPage.ARABIC
@@ -226,6 +227,7 @@ class KepordKeyboardView @JvmOverloads constructor(
         if (forceDefaultLanguage) {
             currentPage = if (newConfig.defaultLanguageArabic) KeyboardPage.ARABIC else KeyboardPage.ENGLISH
             lastAlphaPage = currentPage
+            onPageChanged?.invoke(currentPage)
         }
         rebuildPalette()
         invalidateShaderCache()
@@ -241,8 +243,42 @@ class KepordKeyboardView @JvmOverloads constructor(
         lastAlphaPage = currentPage
         isShiftOn = false
         isCapsLock = false
+        requestLayout()
         layoutKeys(width, height)
         invalidate()
+        onPageChanged?.invoke(currentPage)
+    }
+
+    fun isNumpadActive(): Boolean = currentPage == KeyboardPage.NUMPAD
+
+    fun activateNumpad() {
+        if (currentPage == KeyboardPage.NUMPAD) return
+        if (currentPage == KeyboardPage.ARABIC || currentPage == KeyboardPage.ARABIC_SHIFT || currentPage == KeyboardPage.ENGLISH) {
+            lastAlphaPage = if (currentPage == KeyboardPage.ARABIC_SHIFT) KeyboardPage.ARABIC else currentPage
+        }
+        currentPage = KeyboardPage.NUMPAD
+        isLongPressOpen = false
+        activeKey = null
+        popupDelegate?.hidePopup()
+        requestLayout()
+        layoutKeys(width, height)
+        invalidate()
+        onPageChanged?.invoke(currentPage)
+    }
+
+    fun toggleNumpad() {
+        if (currentPage == KeyboardPage.NUMPAD) {
+            currentPage = lastAlphaPage
+            isLongPressOpen = false
+            activeKey = null
+            popupDelegate?.hidePopup()
+            requestLayout()
+            layoutKeys(width, height)
+            invalidate()
+            onPageChanged?.invoke(currentPage)
+        } else {
+            activateNumpad()
+        }
     }
 
     fun setActiveWindowVisibility(visible: Boolean) {
@@ -466,7 +502,6 @@ class KepordKeyboardView @JvmOverloads constructor(
             }
         }
 
-        // Fallback local popup draw only when external full-panel overlay is absent (e.g. inside Settings Preview)
         if (popupDelegate == null) {
             val ak = activeKey
             if (ak != null) {
@@ -637,9 +672,11 @@ class KepordKeyboardView @JvmOverloads constructor(
             spec.action == KeyAction.SPACE -> 13.5f
             spec.action == KeyAction.TO_SYMBOLS_1 ||
                 spec.action == KeyAction.TO_SYMBOLS_2 ||
-                spec.action == KeyAction.TO_ALPHA -> 12.5f
+                spec.action == KeyAction.TO_ALPHA ||
+                spec.action == KeyAction.TO_NUMPAD -> 12.5f
             label.length >= 4 -> 11.0f
             label.length >= 2 -> 14.5f
+            currentPage == KeyboardPage.NUMPAD -> 21.5f
             else -> 19.2f
         }
         val textSizePx = baseSp * spScale * config.letterSizeScale
@@ -939,15 +976,24 @@ class KepordKeyboardView @JvmOverloads constructor(
                     lastAlphaPage = if (currentPage == KeyboardPage.ARABIC_SHIFT) KeyboardPage.ARABIC else currentPage
                 }
                 currentPage = KeyboardPage.SYMBOLS_1
+                requestLayout()
                 layoutKeys(width, height)
+                onPageChanged?.invoke(currentPage)
             }
             KeyAction.TO_SYMBOLS_2 -> {
                 currentPage = KeyboardPage.SYMBOLS_2
+                requestLayout()
                 layoutKeys(width, height)
+                onPageChanged?.invoke(currentPage)
             }
             KeyAction.TO_ALPHA -> {
                 currentPage = lastAlphaPage
+                requestLayout()
                 layoutKeys(width, height)
+                onPageChanged?.invoke(currentPage)
+            }
+            KeyAction.TO_NUMPAD -> {
+                activateNumpad()
             }
             KeyAction.SHIFT -> {
                 if (currentPage == KeyboardPage.ENGLISH) {
@@ -1122,96 +1168,4 @@ class KepordKeyboardView @JvmOverloads constructor(
         val p = phase % 1f
         when (config.wavePattern) {
             WavePattern.HORIZONTAL -> shaderMatrix.setTranslate(p * w, 0f)
-            WavePattern.VERTICAL -> shaderMatrix.setTranslate(0f, p * h)
-            WavePattern.DIAGONAL -> shaderMatrix.setTranslate(p * w, p * h)
-            WavePattern.RADIAL -> {
-                val scale = 0.7f + 0.6f * (0.5f + 0.5f * sin(phase * 2f * PI.toFloat()))
-                shaderMatrix.setScale(scale, scale, w * 0.5f, h * 0.5f)
-            }
-            else -> Unit
-        }
-        shader.setLocalMatrix(shaderMatrix)
-    }
-
-    private fun evaluateKeyColor(
-        pk: PlacedKey,
-        index: Int,
-        totalKeys: Int,
-        phase: Float,
-        nowMs: Long,
-        isPressed: Boolean
-    ): Int {
-        var base = if (config.letterColorMode == LetterColorMode.STATIC) {
-            config.staticLetterColor
-        } else {
-            val t = when (config.wavePattern) {
-                WavePattern.HORIZONTAL -> (pk.normX - phase)
-                WavePattern.VERTICAL -> (pk.normY - phase)
-                WavePattern.DIAGONAL -> ((pk.normX + pk.normY) * 0.5f - phase)
-                WavePattern.RADIAL -> {
-                    val d = hypot(pk.normX - 0.5f, pk.normY - 0.5f)
-                    (d * 1.4f - phase)
-                }
-                WavePattern.BREATHING -> phase * 0.55f
-                WavePattern.KEY_CASCADE -> ((index.toFloat() / totalKeys.toFloat()) - phase)
-            }
-            samplePalette(t)
-        }
-
-        if (config.reactiveTouchRipple) {
-            val boost = computeRippleBoost(pk.rect.centerX(), pk.rect.centerY(), nowMs)
-            if (boost > 0.02f) {
-                base = blendToWhite(base, boost * 0.75f)
-            }
-        }
-        if (isPressed) {
-            base = blendToWhite(base, 0.5f)
-        }
-        return base
-    }
-
-    private fun samplePalette(tInput: Float): Int {
-        val stops = paletteStops
-        if (stops.size <= 1) return stops.firstOrNull() ?: Color.WHITE
-        val t = ((tInput % 1f) + 1f) % 1f
-        val scaled = t * (stops.size - 1)
-        val idx = scaled.toInt().coerceIn(0, stops.size - 2)
-        val frac = scaled - idx
-        val c1 = stops[idx]
-        val c2 = stops[idx + 1]
-        val r = (Color.red(c1) + (Color.red(c2) - Color.red(c1)) * frac).toInt()
-        val g = (Color.green(c1) + (Color.green(c2) - Color.green(c1)) * frac).toInt()
-        val b = (Color.blue(c1) + (Color.blue(c2) - Color.blue(c1)) * frac).toInt()
-        return Color.rgb(r.coerceIn(0, 255), g.coerceIn(0, 255), b.coerceIn(0, 255))
-    }
-
-    private fun scaleBrightness(color: Int, factor: Float): Int {
-        val r = (Color.red(color) * factor).toInt().coerceIn(0, 255)
-        val g = (Color.green(color) * factor).toInt().coerceIn(0, 255)
-        val b = (Color.blue(color) * factor).toInt().coerceIn(0, 255)
-        return Color.rgb(r, g, b)
-    }
-
-    private fun blendToWhite(color: Int, amt: Float): Int {
-        val f = amt.coerceIn(0f, 1f)
-        val r = (Color.red(color) + (255 - Color.red(color)) * f).toInt()
-        val g = (Color.green(color) + (255 - Color.green(color)) * f).toInt()
-        val b = (Color.blue(color) + (255 - Color.blue(color)) * f).toInt()
-        return Color.rgb(r, g, b)
-    }
-
-    private fun performHaptic(ms: Int) {
-        if (ms <= 0) return
-        val vib = vibrator ?: return
-        if (!vib.hasVibrator()) return
-        try {
-            vib.vibrate(VibrationEffect.createOneShot(ms.toLong(), VibrationEffect.DEFAULT_AMPLITUDE))
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun playMechanicalSound() {
-        if (!config.keySoundEnabled) return
-        soundEngine?.playKeyClick(config.mechanicalSoundProfile, config.keySoundVolume)
-    }
-}
+            WavePattern
