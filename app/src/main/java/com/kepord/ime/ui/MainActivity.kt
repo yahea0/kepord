@@ -130,6 +130,9 @@ import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
+    private val requestedTabState = mutableIntStateOf(0)
+    private val requestedTabTrigger = mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.statusBarColor = AndroidColor.BLACK
@@ -138,6 +141,9 @@ class MainActivity : ComponentActivity() {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
+
+        requestedTabState.intValue = intent?.getIntExtra("open_tab", 0) ?: 0
+        requestedTabTrigger.intValue++
 
         val app = applicationContext as KepordApplication
 
@@ -148,10 +154,19 @@ class MainActivity : ComponentActivity() {
                     clipboardStore = app.clipboardStore,
                     aiPrefs = app.aiPrefs,
                     aiEngine = app.aiEngine,
-                    soundEngine = app.soundEngine
+                    soundEngine = app.soundEngine,
+                    requestedTab = requestedTabState.intValue,
+                    requestedTrigger = requestedTabTrigger.intValue
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        requestedTabState.intValue = intent.getIntExtra("open_tab", 0)
+        requestedTabTrigger.intValue++
     }
 }
 
@@ -170,13 +185,21 @@ private fun KepordMainScreen(
     clipboardStore: ClipboardStore,
     aiPrefs: KepordAiPrefs,
     aiEngine: KepordAiEngine,
-    soundEngine: MechanicalSoundEngine
+    soundEngine: MechanicalSoundEngine,
+    requestedTab: Int,
+    requestedTrigger: Int
 ) {
     val context = LocalContext.current
     val config by preferences.config.collectAsState()
     val clips by clipboardStore.entries.collectAsState()
     val aiState by aiPrefs.state.collectAsState()
-    var activeTab by remember { mutableIntStateOf(0) }
+    var activeTab by remember { mutableIntStateOf(requestedTab.coerceIn(0, KepordTab.entries.lastIndex)) }
+
+    LaunchedEffect(requestedTrigger) {
+        if (requestedTrigger > 0) {
+            activeTab = requestedTab.coerceIn(0, KepordTab.entries.lastIndex)
+        }
+    }
 
     var isImeEnabled by remember { mutableStateOf(false) }
     var isImeSelected by remember { mutableStateOf(false) }
@@ -1105,16 +1128,50 @@ private fun AiConfigurationTab(
     val scope = rememberCoroutineScope()
 
     var bulkKeysInput by remember { mutableStateOf("") }
-    var customBaseUrlInput by remember(aiState.customBaseUrl) { mutableStateOf(aiState.customBaseUrl) }
-    var manualModelInput by remember(aiState.selectedModel) { mutableStateOf(aiState.selectedModel) }
-    var systemPromptInput by remember(aiState.systemPrompt) { mutableStateOf(aiState.systemPrompt) }
+    var customBaseUrlInput by remember { mutableStateOf(aiState.customBaseUrl) }
+    var manualModelInput by remember { mutableStateOf(aiState.selectedModel) }
+    var systemPromptInput by remember { mutableStateOf(aiState.systemPrompt) }
     var testPromptInput by remember { mutableStateOf("ما هو سعر صرف الدولار مقابل اليورو والريال اليوم؟") }
     var testReplyOutput by remember { mutableStateOf("") }
     var statusBanner by remember { mutableStateOf("") }
     var isFetchingModels by remember { mutableStateOf(false) }
     var isTestingChat by remember { mutableStateOf(false) }
 
+    LaunchedEffect(aiState.customBaseUrl) {
+        if (customBaseUrlInput != aiState.customBaseUrl) {
+            customBaseUrlInput = aiState.customBaseUrl
+        }
+    }
+    LaunchedEffect(aiState.selectedModel) {
+        if (manualModelInput.trim() != aiState.selectedModel) {
+            manualModelInput = aiState.selectedModel
+        }
+    }
+    LaunchedEffect(aiState.systemPrompt) {
+        if (systemPromptInput != aiState.systemPrompt) {
+            systemPromptInput = aiState.systemPrompt
+        }
+    }
+
     val providerKeys = aiState.keys.filter { it.provider == aiState.provider }
+
+    fun commitPendingKeysIfAny(): Boolean {
+        if (bulkKeysInput.isBlank()) return false
+        val res = aiPrefs.addKeysBulk(aiState.provider, bulkKeysInput)
+        bulkKeysInput = ""
+        val msg = when {
+            res.addedCount > 0 && res.skippedLimitCount > 0 ->
+                "تمت إضافة ${res.addedCount} مفتاح (وصلت للحد الأقصى ${KepordAiPrefs.MAX_KEYS_PER_PROVIDER})"
+            res.addedCount > 0 ->
+                "تمت إضافة ${res.addedCount} مفتاح (الإجمالي: ${res.totalCount}/${KepordAiPrefs.MAX_KEYS_PER_PROVIDER})"
+            res.skippedLimitCount > 0 ->
+                "تم بلوغ الحد الأقصى (${KepordAiPrefs.MAX_KEYS_PER_PROVIDER} مفتاح)"
+            else ->
+                "لم يتم العثور على مفاتيح جديدة صالحة"
+        }
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        return res.addedCount > 0
+    }
 
     Column(
         modifier = Modifier
@@ -1168,9 +1225,9 @@ private fun AiConfigurationTab(
             )
         }
 
-        LuxuryCard(title = "مفاتيح API والتبديل الذكي التلقائي (${providerKeys.size} مفاتيح)") {
+        LuxuryCard(title = "مفاتيح API والتبديل الذكي (${providerKeys.size} / ${KepordAiPrefs.MAX_KEYS_PER_PROVIDER})") {
             Text(
-                text = "أضف مفتاحاً واحداً أو عدة مفاتيح (مفتاح في كل سطر). عند نفاد حصة مفتاح أو بلوغ حده المؤقت يتم التبديل تلقائياً للمفتاح التالي دون انقطاع:",
+                text = "يدعم حتى 100 مفتاح لكل مزود (سطر أو فاصلة أو مسافة بين كل مفتاح). يتم تنقية المفاتيح تلقائياً والتبديل عند نفاد الحصة دون توقف:",
                 color = KepordPalette.MutedGray,
                 fontSize = 11.5.sp
             )
@@ -1180,9 +1237,9 @@ private fun AiConfigurationTab(
                 onValueChange = { bulkKeysInput = it },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 82.dp, max = 140.dp),
+                    .heightIn(min = 86.dp, max = 160.dp),
                 placeholder = {
-                    Text("الصق مفتاحاً أو عدة مفاتيح هنا (سطر لكل مفتاح)...", color = KepordPalette.MutedGray, fontSize = 12.sp)
+                    Text("الصق مفتاحاً أو حتى 100 مفتاح هنا (سطر لكل مفتاح)...", color = KepordPalette.MutedGray, fontSize = 12.sp)
                 },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = Color.White,
@@ -1194,30 +1251,41 @@ private fun AiConfigurationTab(
                 )
             )
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = {
-                        aiPrefs.addKeysBulk(aiState.provider, bulkKeysInput)
-                        bulkKeysInput = ""
-                        Toast.makeText(context, "تمت إضافة المفاتيح لقائمة التبديل الذكي", Toast.LENGTH_SHORT).show()
-                    },
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black)
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text("إضافة المفاتيح", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                }
+            Button(
+                onClick = { commitPendingKeysIfAny() },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black)
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(5.dp))
+                Text("إضافة المفاتيح إلى القائمة", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
 
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = {
                         aiPrefs.resetKeyStatuses(aiState.provider)
                         Toast.makeText(context, "تم تصفير وإعادة تنشيط كل مفاتيح المزود", Toast.LENGTH_SHORT).show()
                     },
+                    modifier = Modifier.weight(1f),
                     border = BorderStroke(1.dp, KepordPalette.BorderStrong),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
                 ) {
                     Text("إعادة تنشيط الكل", fontSize = 11.sp)
+                }
+
+                if (providerKeys.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = {
+                            aiPrefs.clearProviderKeys(aiState.provider)
+                            Toast.makeText(context, "تم حذف جميع مفاتيح هذا المزود", Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.weight(1f),
+                        border = BorderStroke(1.dp, KepordPalette.BorderStrong),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
+                    ) {
+                        Text("حذف كل المفاتيح", fontSize = 11.sp)
+                    }
                 }
             }
 
@@ -1228,47 +1296,54 @@ private fun AiConfigurationTab(
                     fontSize = 12.sp
                 )
             } else {
-                providerKeys.forEach { k ->
-                    val now = System.currentTimeMillis()
-                    val statusLabel = if (k.status == AiKeyStatus.COOLDOWN && k.cooldownUntilMs > now) {
-                        val sec = ((k.cooldownUntilMs - now) / 1000L).coerceAtLeast(1L)
-                        "استراحة مؤقتة (${sec}s)"
-                    } else if (k.status == AiKeyStatus.COOLDOWN) {
-                        AiKeyStatus.ACTIVE.titleAr
-                    } else {
-                        k.status.titleAr
-                    }
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(providerKeys, key = { it.id }) { k ->
+                        val now = System.currentTimeMillis()
+                        val statusLabel = if (k.status == AiKeyStatus.COOLDOWN && k.cooldownUntilMs > now) {
+                            val sec = ((k.cooldownUntilMs - now) / 1000L).coerceAtLeast(1L)
+                            "استراحة مؤقتة (${sec}s)"
+                        } else if (k.status == AiKeyStatus.COOLDOWN) {
+                            AiKeyStatus.ACTIVE.titleAr
+                        } else {
+                            k.status.titleAr
+                        }
 
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = KepordPalette.PureBlack,
-                        border = BorderStroke(1.dp, if (k.status == AiKeyStatus.ACTIVE) KepordPalette.BorderStrong else Color.White)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = KepordPalette.PureBlack,
+                            border = BorderStroke(1.dp, if (k.status == AiKeyStatus.ACTIVE) KepordPalette.BorderStrong else Color.White)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "${k.label}  •  ${KepordAiPrefs.maskKey(k.apiKey)}",
-                                    color = Color.White,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = if (k.lastError.isNotBlank() && k.status != AiKeyStatus.ACTIVE) "$statusLabel • ${k.lastError}" else statusLabel,
-                                    color = KepordPalette.MutedGray,
-                                    fontSize = 10.5.sp
-                                )
-                            }
-                            IconButton(
-                                onClick = { aiPrefs.removeKey(k.id) },
-                                modifier = Modifier.size(30.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                Icon(Icons.Rounded.Delete, contentDescription = "حذف المفتاح", tint = KepordPalette.MutedGray, modifier = Modifier.size(18.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${k.label}  •  ${KepordAiPrefs.maskKey(k.apiKey)}",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = if (k.lastError.isNotBlank() && k.status != AiKeyStatus.ACTIVE) "$statusLabel • ${k.lastError}" else statusLabel,
+                                        color = KepordPalette.MutedGray,
+                                        fontSize = 10.5.sp
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { aiPrefs.removeKey(k.id) },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "حذف المفتاح", tint = KepordPalette.MutedGray, modifier = Modifier.size(18.dp))
+                                }
                             }
                         }
                     }
@@ -1297,12 +1372,16 @@ private fun AiConfigurationTab(
             Button(
                 onClick = {
                     if (isFetchingModels) return@Button
+                    commitPendingKeysIfAny()
                     isFetchingModels = true
                     statusBanner = "جاري الاتصال وجلب النماذج المتاحة..."
                     scope.launch {
-                        val res = aiEngine.fetchAvailableModels()
-                        isFetchingModels = false
-                        statusBanner = res.message
+                        try {
+                            val res = aiEngine.fetchAvailableModels()
+                            statusBanner = res.message
+                        } finally {
+                            isFetchingModels = false
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -1378,18 +1457,22 @@ private fun AiConfigurationTab(
             OutlinedButton(
                 onClick = {
                     if (isTestingChat || testPromptInput.isBlank()) return@OutlinedButton
+                    commitPendingKeysIfAny()
                     isTestingChat = true
                     testReplyOutput = "جاري الإرسال والتبديل الذكي للمفاتيح..."
                     scope.launch {
-                        val res = aiEngine.sendChat(emptyList(), testPromptInput)
-                        isTestingChat = false
-                        val meta = buildList {
-                            if (res.usedKeyLabel.isNotBlank()) add(res.usedKeyLabel)
-                            if (res.switchedKeysCount > 0) add("تبديل ×${res.switchedKeysCount}")
-                            if (res.usedWebSearch) add("بحث ويب ✓")
-                            if (res.sourcesText.isNotBlank()) add(res.sourcesText)
-                        }.joinToString(" • ")
-                        testReplyOutput = if (meta.isNotBlank()) "${res.text}\n\n[$meta]" else res.text
+                        try {
+                            val res = aiEngine.sendChat(emptyList(), testPromptInput)
+                            val meta = buildList {
+                                if (res.usedKeyLabel.isNotBlank()) add(res.usedKeyLabel)
+                                if (res.switchedKeysCount > 0) add("تبديل ×${res.switchedKeysCount}")
+                                if (res.usedWebSearch) add("بحث ويب ✓")
+                                if (res.sourcesText.isNotBlank()) add(res.sourcesText)
+                            }.joinToString(" • ")
+                            testReplyOutput = if (meta.isNotBlank()) "${res.text}\n\n[$meta]" else res.text
+                        } finally {
+                            isTestingChat = false
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
