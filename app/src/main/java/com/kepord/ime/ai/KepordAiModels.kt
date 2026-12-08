@@ -67,7 +67,8 @@ data class AiChatMessage(
     val id: String = UUID.randomUUID().toString(),
     val isUser: Boolean,
     val text: String,
-    val meta: String = ""
+    val meta: String = "",
+    val isError: Boolean = false
 )
 
 data class AiConfigState(
@@ -79,6 +80,12 @@ data class AiConfigState(
     val keys: List<AiApiKeyEntry> = emptyList(),
     val fetchedModels: List<AiModelInfo> = emptyList(),
     val roundRobinIndex: Int = 0
+)
+
+data class BulkAddResult(
+    val addedCount: Int,
+    val totalCount: Int,
+    val skippedLimitCount: Int
 )
 
 class KepordAiPrefs(context: Context) {
@@ -97,35 +104,64 @@ class KepordAiPrefs(context: Context) {
         _state.value = next
     }
 
-    fun addKeysBulk(provider: AiProvider, rawLines: String, labelPrefix: String = "مفتاح") {
-        val newKeys = rawLines
-            .split('\n', ',', ';')
-            .map { it.trim() }
-            .filter { it.length >= 8 }
-        if (newKeys.isEmpty()) return
+    fun addKeysBulk(
+        provider: AiProvider,
+        rawLines: String,
+        labelPrefix: String = "مفتاح"
+    ): BulkAddResult {
+        val parsedKeys = rawLines
+            .split(Regex("[\\r\\n,;\\s]+"))
+            .map { sanitizeApiKey(it) }
+            .filter { it.length >= 10 }
+            .distinct()
+
+        if (parsedKeys.isEmpty()) {
+            val count = _state.value.keys.count { it.provider == provider }
+            return BulkAddResult(0, count, 0)
+        }
+
+        var addedCount = 0
+        var totalForProvider = 0
+        var skippedLimit = 0
 
         update { s ->
-            val existingSet = s.keys.filter { it.provider == provider }.map { it.apiKey }.toSet()
+            val existingProviderKeys = s.keys.filter { it.provider == provider }
+            val existingSet = existingProviderKeys.map { it.apiKey }.toSet()
+            val remainingCapacity = (MAX_KEYS_PER_PROVIDER - existingProviderKeys.size).coerceAtLeast(0)
+
             val added = mutableListOf<AiApiKeyEntry>()
-            var idx = s.keys.count { it.provider == provider } + 1
-            for (k in newKeys) {
-                if (k !in existingSet) {
-                    added.add(
-                        AiApiKeyEntry(
-                            provider = provider,
-                            label = "$labelPrefix #$idx",
-                            apiKey = k
-                        )
-                    )
-                    idx++
+            var idx = existingProviderKeys.size + 1
+
+            for (k in parsedKeys) {
+                if (k in existingSet) continue
+                if (added.size >= remainingCapacity) {
+                    skippedLimit++
+                    continue
                 }
+                added.add(
+                    AiApiKeyEntry(
+                        provider = provider,
+                        label = "$labelPrefix #$idx",
+                        apiKey = k
+                    )
+                )
+                idx++
             }
+
+            addedCount = added.size
+            totalForProvider = existingProviderKeys.size + added.size
             s.copy(keys = s.keys + added)
         }
+
+        return BulkAddResult(addedCount, totalForProvider, skippedLimit)
     }
 
     fun removeKey(id: String) {
         update { s -> s.copy(keys = s.keys.filterNot { it.id == id }) }
+    }
+
+    fun clearProviderKeys(provider: AiProvider) {
+        update { s -> s.copy(keys = s.keys.filterNot { it.provider == provider }) }
     }
 
     fun resetKeyStatuses(provider: AiProvider? = null) {
@@ -222,17 +258,20 @@ class KepordAiPrefs(context: Context) {
                 val obj = arr.getJSONObject(i)
                 val prov = runCatching { AiProvider.valueOf(obj.getString("provider")) }.getOrNull() ?: continue
                 val status = runCatching { AiKeyStatus.valueOf(obj.optString("status")) }.getOrDefault(AiKeyStatus.ACTIVE)
-                out.add(
-                    AiApiKeyEntry(
-                        id = obj.optString("id", UUID.randomUUID().toString()),
-                        provider = prov,
-                        label = obj.optString("label", "مفتاح"),
-                        apiKey = obj.getString("apiKey"),
-                        status = status,
-                        cooldownUntilMs = obj.optLong("cooldownUntilMs", 0L),
-                        lastError = obj.optString("lastError", "")
+                val cleanKey = sanitizeApiKey(obj.getString("apiKey"))
+                if (cleanKey.isNotEmpty()) {
+                    out.add(
+                        AiApiKeyEntry(
+                            id = obj.optString("id", UUID.randomUUID().toString()),
+                            provider = prov,
+                            label = obj.optString("label", "مفتاح"),
+                            apiKey = cleanKey,
+                            status = status,
+                            cooldownUntilMs = obj.optLong("cooldownUntilMs", 0L),
+                            lastError = obj.optString("lastError", "")
+                        )
                     )
-                )
+                }
             }
         }
         return out
@@ -257,10 +296,41 @@ class KepordAiPrefs(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "kepord_ai_prefs_v1"
+        const val MAX_KEYS_PER_PROVIDER = 100
 
         fun maskKey(key: String): String {
             if (key.length <= 10) return "••••"
             return "${key.take(5)}••••${key.takeLast(4)}"
+        }
+
+        fun sanitizeApiKey(raw: String): String {
+            var cleaned = raw
+                .replace("\u200B", "")
+                .replace("\u200C", "")
+                .replace("\u200D", "")
+                .replace("\u200E", "")
+                .replace("\u200F", "")
+                .replace("\uFEFF", "")
+                .replace("\u00A0", "")
+                .trim()
+                .trim('"', '\'', '`', ',', ';', '(', ')', '[', ']')
+                .removePrefix("Bearer ")
+                .removePrefix("bearer ")
+                .trim()
+
+            val eqIdx = cleaned.indexOf('=')
+            if (eqIdx in 1 until cleaned.length - 1) {
+                val prefix = cleaned.substring(0, eqIdx)
+                if (prefix.all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
+                    cleaned = cleaned.substring(eqIdx + 1).trim().trim('"', '\'')
+                }
+            }
+
+            val sb = StringBuilder(cleaned.length)
+            for (ch in cleaned) {
+                if (ch in '\u0021'..'\u007E') sb.append(ch)
+            }
+            return sb.toString()
         }
     }
 }
