@@ -5,7 +5,8 @@ enum class KeyboardPage {
     ARABIC_SHIFT,
     ENGLISH,
     SYMBOLS_1,
-    SYMBOLS_2
+    SYMBOLS_2,
+    NUMPAD
 }
 
 enum class KeyAction {
@@ -18,6 +19,7 @@ enum class KeyAction {
     TO_SYMBOLS_1,
     TO_SYMBOLS_2,
     TO_ALPHA,
+    TO_NUMPAD,
     OPEN_EMOJI,
     OPEN_CLIPBOARD
 }
@@ -108,7 +110,6 @@ object KeyboardLayouts {
         )
     )
 
-    // مطابق تماماً لتوزيع وأحجام ومحاذاة الأزرار الـ 11 في الصورة
     private val arabicRows = listOf(
         KeyRowSpec(
             heightWeight = 1.0f,
@@ -313,6 +314,45 @@ object KeyboardLayouts {
         )
     )
 
+    private val numpadRows = listOf(
+        KeyRowSpec(
+            heightWeight = 1.08f,
+            keys = listOf(
+                charKey("1", "1", weight = 1.25f),
+                charKey("2", "2", weight = 1.25f),
+                charKey("3", "3", weight = 1.25f),
+                specialKey("⌫", KeyAction.BACKSPACE, weight = 1.10f)
+            )
+        ),
+        KeyRowSpec(
+            heightWeight = 1.08f,
+            keys = listOf(
+                charKey("4", "4", weight = 1.25f),
+                charKey("5", "5", weight = 1.25f),
+                charKey("6", "6", weight = 1.25f),
+                charKey(".", ".", alternates = listOf(".", ",", "-", "+", "*", "/", "%", "#"), weight = 1.10f)
+            )
+        ),
+        KeyRowSpec(
+            heightWeight = 1.08f,
+            keys = listOf(
+                charKey("7", "7", weight = 1.25f),
+                charKey("8", "8", weight = 1.25f),
+                charKey("9", "9", weight = 1.25f),
+                specialKey("مسافة", KeyAction.SPACE, weight = 1.10f)
+            )
+        ),
+        KeyRowSpec(
+            heightWeight = 1.10f,
+            keys = listOf(
+                specialKey("عودة ⌨", KeyAction.TO_ALPHA, weight = 1.25f),
+                charKey("0", "0", alternates = listOf("0", "00", "+"), weight = 1.25f),
+                charKey("-", "-", alternates = listOf("-", "+", "*", "/", "=", "#", "%", ":"), weight = 1.25f),
+                specialKey("↵", KeyAction.ENTER, weight = 1.10f)
+            )
+        )
+    )
+
     fun getRows(page: KeyboardPage, showNumberRow: Boolean): List<KeyRowSpec> {
         val base = when (page) {
             KeyboardPage.ARABIC -> arabicRows
@@ -320,8 +360,9 @@ object KeyboardLayouts {
             KeyboardPage.ENGLISH -> englishRows
             KeyboardPage.SYMBOLS_1 -> symbols1Rows
             KeyboardPage.SYMBOLS_2 -> symbols2Rows
+            KeyboardPage.NUMPAD -> numpadRows
         }
-        return if (showNumberRow && page != KeyboardPage.SYMBOLS_1) {
+        return if (showNumberRow && page != KeyboardPage.SYMBOLS_1 && page != KeyboardPage.NUMPAD) {
             val numRow = if (page == KeyboardPage.ARABIC || page == KeyboardPage.ARABIC_SHIFT) {
                 arabicNumberRow
             } else {
